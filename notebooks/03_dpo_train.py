@@ -76,16 +76,33 @@ assert torch.cuda.is_available(), "DPO needs a CUDA GPU. See HARDWARE-GUIDE.md."
 # sequences, not from a second copy of the weights.
 
 # %%
-from unsloth import FastLanguageModel
-from peft import PeftModel
+# ─── T4 FIX: Load via standard HuggingFace transformers, NOT unsloth ─────────
+# Root cause: Unsloth patches ALL attention modules to use xformers after
+# from_pretrained(), ignoring attn_implementation. xformers cannot backpropagate
+# through GQA (BMGHK format) on T4 (compute capability 7.5).
+# Solution: load base model with transformers + eager attention (pure PyTorch),
+# then load the SFT adapter and add a new DPO LoRA on top.
+from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+from peft import PeftModel, get_peft_model, LoraConfig
+import torch
 
-# Policy — gets new DPO LoRA adapter on top of SFT LoRA
-model, tokenizer = FastLanguageModel.from_pretrained(
-    model_name=BASE_MODEL,
-    max_seq_length=MAX_LEN,
-    dtype=None,
+bnb_config = BitsAndBytesConfig(
     load_in_4bit=True,
+    bnb_4bit_quant_type="nf4",
+    bnb_4bit_compute_dtype=torch.float16,  # fp16 — T4 has no native bf16
+    bnb_4bit_use_double_quant=True,
 )
+
+# Load base model — attn_implementation="eager" = pure PyTorch, no xformers
+print(f"Loading base model: {BASE_MODEL} with eager attention (no xformers)")
+model = AutoModelForCausalLM.from_pretrained(
+    BASE_MODEL,
+    quantization_config=bnb_config,
+    device_map="auto",
+    attn_implementation="eager",  # ← Key fix: bypass xformers entirely
+    torch_dtype=torch.float16,
+)
+tokenizer = AutoTokenizer.from_pretrained(BASE_MODEL)
 if tokenizer.pad_token is None:
     tokenizer.pad_token = tokenizer.eos_token
 
@@ -94,10 +111,10 @@ model = PeftModel.from_pretrained(model, str(SFT_PATH), is_trainable=True)
 print(f"Policy: {model.__class__.__name__} with SFT adapter loaded")
 
 # %%
-# Wrap policy with NEW LoRA adapter for DPO updates (don't merge SFT — keep stacked)
-# Unsloth re-applies LoRA on top of the existing PeftModel.
-model = FastLanguageModel.get_peft_model(
-    model,
+# Add new LoRA adapter for DPO updates (stacked on top of SFT LoRA)
+from peft import LoraConfig
+
+dpo_lora_config = LoraConfig(
     r=16,
     lora_alpha=32,
     lora_dropout=0.0,
@@ -106,12 +123,13 @@ model = FastLanguageModel.get_peft_model(
         "q_proj", "k_proj", "v_proj", "o_proj",
         "gate_proj", "up_proj", "down_proj",
     ],
-    use_gradient_checkpointing="unsloth",
-    random_state=42,
-    use_rslora=False,
-    loftq_config=None,
+    task_type="CAUSAL_LM",
 )
+model.add_adapter(dpo_lora_config, adapter_name="dpo")
+model.set_adapter("dpo")
+model.enable_input_require_grads()
 print(f"Trainable params (DPO LoRA): {sum(p.numel() for p in model.parameters() if p.requires_grad):,}")
+
 
 # %% [markdown]
 # > **Why no separate `ref_model=` argument?** Modern TRL (≥ 0.12) auto-detects
@@ -139,8 +157,8 @@ dpo_config = DPOConfig(
     logging_steps=10,
     save_strategy="no",
     optim="adamw_8bit",
-    bf16=torch.cuda.is_bf16_supported(),
-    fp16=not torch.cuda.is_bf16_supported(),
+    bf16=False,   # T4 has no native bf16 — force fp16 to avoid xformers dtype mismatch
+    fp16=True,
     seed=42,
     loss_type="sigmoid",         # DPO standard (alternatives: ipo, hinge, kto)
     report_to="none",
